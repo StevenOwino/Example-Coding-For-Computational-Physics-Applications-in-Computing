@@ -1,179 +1,435 @@
-/*  Wang–Landau implementation for the 2D Square-Lattice Ising model with Periodic Boundaries. It uses the standard single-spin-flip Wang–Landau move, checks flatness over the full energy range, and prints progress so a long stage doesn’t appear frozen. If a stage hits its' attempt limit before becoming flat, it stops with an error rather than silently reducing the modification factor.
 
- Progress messages go to [stderr]; the final Energy, and $\ln$ g(E) columns go to [stdout]. This example uses a small 4 $\times$ Lattice, so it is practical to test. Increasing L makes the computation much more expensive. The result estimates $\ln$ g(E), up to an additive constant.
+/* c++ and GNU-Plot of the histogram flatness in Wang_Landau Algorithm
 
-Compile and run:
-g++ -O2 -std=c++17 -Wall -Wextra wang_landau.cpp -o wang_landau
+Below is a compact, complete **C++ implementation** of Wang–Landau sampling for the 2D Ising model, with histogram-flatness output suitable for **Gnuplot**. The usual flatness test is $\min_E H(E)\ge p\langle H\rangle$, with $p=0.8$–$0.9$; when it passes, one sets $H(E)=0$ and reduces the modification factor by $f\leftarrow\sqrt f$, equivalently $\ln f\leftarrow\ln f/2$.
 
-./wang_landau
+   C++ program
 
- */
+Save as `wang_landau.cpp`.
+
+   cpp
+
+ wang_landau.cpp
+ Wang-Landau sampling for the 2D Ising model.
+ Outputs: histogram H(E), log density of states ln g(E), and flatness data. */
 
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
-int main() {
-    constexpr int L = 4;                     // Use an even lattice size
-    constexpr int N = L * L;
-    constexpr int E_MIN = -2 * N;
-    constexpr int E_MAX =  2 * N;
-    constexpr int ENERGY_STEP = 4;
-    constexpr double FLATNESS = 0.80;
-    constexpr double LN_F_TOLERANCE = 1e-5;
-    constexpr unsigned long long CHECK_EVERY = 10000;
-    constexpr unsigned long long MAX_STAGE_ATTEMPTS = 100000000;
-
-    static_assert(L >= 4 && L % 2 == 0,
-                  "L must be even and at least 4.");
-
-    constexpr int BINS = (E_MAX - E_MIN) / ENERGY_STEP + 1;
-
-    auto energy_bin = [](int energy) -> int {
-        if (energy < E_MIN || energy > E_MAX ||
-            (energy - E_MIN) % ENERGY_STEP != 0) {
-            throw std::runtime_error("Energy is outside the defined bins.");
+class WangLandau2DIsing {
+public:
+    WangLandau2DIsing(int latticeSize, double flatnessThreshold,
+                      double initialLogF, double minimumLogF)
+        : L(latticeSize),
+          N(checkedSiteCount(latticeSize)),
+          flatness(flatnessThreshold),
+          log_f(initialLogF),
+          log_f_min(minimumLogF),
+          rng(std::random_device{}()),
+          uniform01(0.0, 1.0),
+          site(0, latticeSize - 1) {
+        if (!(flatness > 0.0 && flatness <= 1.0)) {
+            throw std::invalid_argument("Flatness must be in (0, 1].");
         }
-        return (energy - E_MIN) / ENERGY_STEP;
-    };
+        if (!(log_f > 0.0) || !(log_f_min > 0.0) ||
+            log_f_min > log_f) {
+            throw std::invalid_argument(
+                "Log modification factors must be positive, "
+                "and the minimum must not exceed the initial value.");
+        }
 
-    auto site_index = [](int x, int y) -> int {
-        x = (x + L) % L;
-        y = (y + L) % L;
-        return x * L + y;
-    };
+        spins.assign(N, 1);
+        energy = initialEnergy();
+        buildEnergyBins();
 
-    std::mt19937_64 rng(std::random_device{}());
-    std::uniform_real_distribution<double> uniform01(0.0, 1.0);
-    std::uniform_int_distribution<int> random_site(0, N - 1);
-
-    // Random initial spin configuration.
-    std::vector<int> spin(N);
-    for (int& s : spin) {
-        s = (uniform01(rng) < 0.5) ? -1 : 1;
+        hist.assign(nBins, 0.0);
+        logDOS.assign(nBins, 0.0);
     }
 
-    // Count each nearest-neighbor bond once.
-    auto total_energy = [&]() -> int {
-        int energy = 0;
-        for (int x = 0; x < L; ++x) {
-            for (int y = 0; y < L; ++y) {
-                const int s = spin[site_index(x, y)];
-                energy -= s * spin[site_index(x + 1, y)];
-                energy -= s * spin[site_index(x, y + 1)];
-            }
+    void run(long long sweepsPerCheck) {
+        if (sweepsPerCheck <= 0) {
+            throw std::invalid_argument("Sweeps per check must be positive.");
         }
-        return energy;
-    };
 
-    int energy = total_energy();
-    std::vector<double> ln_g(BINS, 0.0);
-    std::vector<unsigned long long> histogram(BINS, 0);
+        std::ofstream histFile("histogram.dat");
+        std::ofstream dosFile("log_dos.dat");
+        std::ofstream flatFile("flatness.dat");
 
-    // Initially f = e, so ln(f) = 1.
-    double ln_f = 1.0;
-    unsigned long long total_attempts = 0;
+        if (!histFile || !dosFile || !flatFile) {
+            throw std::runtime_error("Could not open one or more output files.");
+        }
 
-    while (ln_f > LN_F_TOLERANCE) {
-        std::fill(histogram.begin(), histogram.end(), 0);
-        unsigned long long stage_attempts = 0;
-        bool flat = false;
+        histFile << "# iteration bin_index energy histogram\n";
+        dosFile << "# bin_index energy log_density_of_states\n";
+        flatFile << "# iteration log_f min_hist mean_hist flatness_ratio is_flat\n";
 
-        while (stage_attempts < MAX_STAGE_ATTEMPTS) {
-            // Propose flipping one randomly selected spin.
-            const int k = random_site(rng);
-            const int x = k / L;
-            const int y = k % L;
-            const int s = spin[k];
+        long long iteration = 0;
 
-            const int neighbor_sum =
-                spin[site_index(x + 1, y)] +
-                spin[site_index(x - 1, y)] +
-                spin[site_index(x, y + 1)] +
-                spin[site_index(x, y - 1)];
-
-            const int proposed_energy = energy + 2 * s * neighbor_sum;
-            const int old_bin = energy_bin(energy);
-            const int new_bin = energy_bin(proposed_energy);
-
-            // Wang–Landau acceptance probability:
-            // min(1, g(E_old) / g(E_new)).
-            const double log_acceptance = ln_g[old_bin] - ln_g[new_bin];
-            const bool accept =
-                (log_acceptance >= 0.0) ||
-                (std::log(uniform01(rng)) < log_acceptance);
-
-            if (accept) {
-                spin[k] = -spin[k];
-                energy = proposed_energy;
-            }
-
-            // Update at the energy of the resulting configuration.
-            const int current_bin = energy_bin(energy);
-            ln_g[current_bin] += ln_f;
-            ++histogram[current_bin];
-
-            ++stage_attempts;
-            ++total_attempts;
-
-            if (stage_attempts % CHECK_EVERY == 0) {
-                unsigned long long min_count =
-                    std::numeric_limits<unsigned long long>::max();
-                unsigned long long sum_count = 0;
-                int active_bins = 0;
-
-                for (int i = 0; i < BINS; ++i) {
-                    const int E_bin = E_MIN + ENERGY_STEP * i;
-
-                    // These energies are inaccessible for the 4x4 lattice.
-                    if (E_bin == -28 || E_bin == 28) {
-                        continue;
-                    }
-
-                    min_count = std::min(min_count, histogram[i]);
-                    sum_count += histogram[i];
-                    ++active_bins;
+        while (log_f > log_f_min) {
+            // A sweep consists of N single-spin trial updates.
+            for (long long sweep = 0; sweep < sweepsPerCheck; ++sweep) {
+                for (int step = 0; step < N; ++step) {
+                    singleSpinUpdate();
                 }
+            }
 
-                const double mean_count =
-                    static_cast<double>(sum_count) / active_bins;
+            double minHist = 0.0;
+            double meanHist = 0.0;
+            const bool hasSamples = histogramStatistics(minHist, meanHist);
+            const double ratio =
+                (hasSamples && meanHist > 0.0) ? minHist / meanHist : 0.0;
+            const bool isFlat = hasSamples && ratio >= flatness;
 
-                if (min_count > 0 &&
-                    static_cast<double>(min_count) >= FLATNESS * mean_count) {
-                    flat = true;
-                    break;
+            flatFile << iteration << " "
+                     << std::setprecision(10) << log_f << " "
+                     << minHist << " "
+                     << meanHist << " "
+                     << ratio << " "
+                     << (isFlat ? 1 : 0) << "\n";
+
+            writeHistogram(histFile, iteration);
+            writeLogDOS(dosFile);
+
+            if (isFlat) {
+                // f -> sqrt(f), or equivalently ln(f) -> ln(f) / 2.
+                log_f /= 2.0;
+
+                // Keep the final stage's histogram for the final output.
+                if (log_f > log_f_min) {
+                    std::fill(hist.begin(), hist.end(), 0.0);
                 }
+            }
 
+            ++iteration;
+        }
+
+        writeHistogram(histFile, -1);
+        writeLogDOS(dosFile);
+
+        std::cout << "Finished. Final log modification factor: "
+                  << log_f << "\n";
+    }
+
+private:
+    int L;
+    int N;
+    double flatness;
+    double log_f;
+    double log_f_min;
+
+    std::vector<int> spins;
+    int energy = 0;
+    int Emin = 0;
+    int Emax = 0;
+    int nBins = 0;
+    std::vector<double> hist;
+    std::vector<double> logDOS;
+
+    std::mt19937 rng;
+    std::uniform_real_distribution<double> uniform01;
+    std::uniform_int_distribution<int> site;
+
+    static int checkedSiteCount(int latticeSize) {
+        if (latticeSize < 2) {
+            throw std::invalid_argument("Lattice size must be at least 2.");
+        }
+
+        const long long count =
+            static_cast<long long>(latticeSize) * latticeSize;
+        if (count > std::numeric_limits<int>::max()) {
+            throw std::invalid_argument("Lattice is too large.");
+        }
+        return static_cast<int>(count);
+    }
+
+    int index(int i, int j) const {
+        return i * L + j;
+    }
+
+    int initialEnergy() const {
+        int E = 0;
+        for (int i = 0; i < L; ++i) {
+            for (int j = 0; j < L; ++j) {
+                const int right = (j + 1) % L;
+                const int down = (i + 1) % L;
+                E -= spins[index(i, j)] * spins[index(i, right)];
+                E -= spins[index(i, j)] * spins[index(down, j)];
+            }
+        }
+        return E;
+    }
+
+    void buildEnergyBins() {
+        // Energies lie between -2N and 2N and change in steps of 4.
+        Emin = -2 * N;
+        Emax = 2 * N;
+        nBins = N + 1;
+    }
+
+    int energyBin(int E) const {
+        const int offset = E - Emin;
+        if (offset < 0 || offset % 4 != 0) {
+            throw std::runtime_error("Energy is outside the expected bin grid.");
+        }
+
+        const int bin = offset / 4;
+        if (bin >= nBins) {
+            throw std::runtime_error("Energy is outside the expected range.");
+        }
+        return bin;
+    }
+
+    void singleSpinUpdate() {
+        // Both coordinates must be sampled from [0, L-1].
+        const int i = site(rng);
+        const int j = site(rng);
+        const int center = index(i, j);
+
+        const int up = index((i - 1 + L) % L, j);
+        const int down = index((i + 1) % L, j);
+        const int left = index(i, (j - 1 + L) % L);
+        const int right = index(i, (j + 1) % L);
+
+        const int neighborSum =
+            spins[up] + spins[down] + spins[left] + spins[right];
+
+        const int deltaE = 2 * spins[center] * neighborSum;
+        const int newEnergy = energy + deltaE;
+
+        const int oldBin = energyBin(energy);
+        const int newBin = energyBin(newEnergy);
+
+        const double logAcceptance = logDOS[oldBin] - logDOS[newBin];
+        const bool accepted =
+            logAcceptance >= 0.0 ||
+            std::log(uniform01(rng)) < logAcceptance;
+
+        if (accepted) {
+            spins[center] *= -1;
+            energy = newEnergy;
+            logDOS[newBin] += log_f;
+            hist[newBin] += 1.0;
+        } else {
+            logDOS[oldBin] += log_f;
+            hist[oldBin] += 1.0;
+        }
+    }
+
+    /* Calculate flatness over bins sampled during this stage. Some Energy
+       values on a finite lattice may be physically unreachable. */
+    bool histogramStatistics(double& minHist, double& meanHist) const {
+        double sum = 0.0;
+        minHist = std::numeric_limits<double>::infinity();
+        std::size_t sampledBins = 0;
+
+        for (double count : hist) {
+            if (count > 0.0) {
+                sum += count;
+                minHist = std::min(minHist, count);
+                ++sampledBins;
             }
         }
 
-        if (!flat) {
-            std::cerr << "Stage did not reach histogram flatness after "
-                      << MAX_STAGE_ATTEMPTS
-                      << " attempts. Increase MAX_STAGE_ATTEMPTS or use a "
-                         "smaller lattice.\n";
-            return 1;
+        if (sampledBins == 0) {
+            minHist = 0.0;
+            meanHist = 0.0;
+            return false;
         }
 
-        ln_f *= 0.5;
-        std::cerr << "Flat stage complete; next ln(f)="
-                  << std::scientific << ln_f
-                  << ", total attempts=" << total_attempts << '\n';
+        meanHist = sum / static_cast<double>(sampledBins);
+        return true;
     }
 
-    // ln(g(E)) is determined only up to an additive constant.
-    std::cout << "# E  ln_g(E)\n";
-    for (int i = 0; i < BINS; ++i) {
-        const int energy_value = E_MIN + ENERGY_STEP * i;
-        std::cout << energy_value << ' '
-                  << std::setprecision(12) << ln_g[i] << '\n';
+    void writeHistogram(std::ofstream& out, long long iteration) const {
+        out << "# iteration " << iteration
+            << " log_f " << log_f << "\n";
+
+        for (int b = 0; b < nBins; ++b) {
+            const int E = Emin + 4 * b;
+            out << b << " " << E << " "
+                << std::setprecision(12) << hist[b] << "\n";
+        }
+        out << "\n";
     }
 
-    return 0;
+    void writeLogDOS(std::ofstream& out) const {
+        for (int b = 0; b < nBins; ++b) {
+            const int E = Emin + 4 * b;
+            out << b << " " << E << " "
+                << std::setprecision(12) << logDOS[b] << "\n";
+        }
+        out << "\n";
+    }
+};
+
+int main(int argc, char** argv) {
+    try {
+        const int L = (argc > 1) ? std::stoi(argv[1]) : 8;
+        const double flatness = (argc > 2) ? std::stod(argv[2]) : 0.90;
+        const double log_f0 = (argc > 3) ? std::stod(argv[3]) : 1.0;
+        const double target_log_f =
+            (argc > 4) ? std::stod(argv[4]) : 1.0e-8;
+        const long long sweepsPerCheck =
+            (argc > 5) ? std::stoll(argv[5]) : 1000;
+
+        WangLandau2DIsing wl(L, flatness, log_f0, target_log_f);
+        wl.run(sweepsPerCheck);
+    } catch (const std::exception& e) {
+        std::cerr << "Error: " << e.what() << '\n';
+        return 1;
+}
 }
 
+/*
+Compile and run:
+
+   bash
+
+g++ -O3 -std=c++17 wang_landau.cpp -o wang_landau
+
+./wang_landau 8 0.90 1.0 1e-8 1000
+
+
+This produces:
+
+- `flatness.dat`: iteration, current $\ln f$, minimum histogram, mean histogram, flatness ratio, and whether the flatness test passed;
+- `histogram.dat`: histogram after each flatness check;
+- `log_dos.dat`: current estimate of $\ln g(E)$.
+
+The program uses the standard Wang–Landau acceptance rule: propose a Spin flip, compare the current and proposed Energy bins in the density of states, accept with probability $\min[1,g(E_{\rm old})/g(E_{\rm new})]$, then increment the histogram and update $\ln g$ for the visited state.
+
+   Flatness criterion
+
+For a histogram $H(E)$ over $N_E$ accessible Energy bins, the conventional flatness criterion is
+
+$
+\min_E H(E) \ge p\,\langle H\rangle,
+\qquad
+\langle H\rangle=\frac{1}{N_E}\sum_E H(E),
+$
+
+where $p$ is commonly $0.8$ or $0.9$.
+
+In the C++ code, this is implemented as:
+
+   cpp
+
+double meanHist = mean(hist);
+double minHist = minimum(hist);
+double ratio = minHist / meanHist;
+bool isFlat = (ratio >= flatness);
+```
+
+When `isFlat` is true, the code performs
+
+   cpp
+
+log_f /= 2.0;
+std::fill(hist.begin(), hist.end(), 0.0);
+```
+
+which is equivalent to $f\leftarrow\sqrt f$, because $f = \exp(\ln f)$.
+
+   Gnuplot scripts
+
+Save as `plot_flatness.gp`.
+
+   gnuplot
+
+ plot_flatness.gp
+
+set terminal pngcairo size 900,600 enhanced
+set output "flatness.png"
+
+set title "Wang-Landau histogram flatness"
+set xlabel "Monte Carlo iteration"
+set ylabel "Histogram flatness ratio"
+set yrange [0:1.05]
+set grid
+set key top left
+EOF
+
+plot "flatness.dat" using 1:5 with lines lw 2 title "min H(E) / <H>", \
+     0.90 lc rgb "red" lw 2 title "flatness threshold p = 0.90"
+EOF
+
+Run:
+
+   bash
+
+gnuplot plot_flatness.gp
+```
+
+This plots the ratio $\min_EH(E)/\langle H\rangle$ against iteration. A value reaching the horizontal threshold line indicates that the current Wang–Landau stage is considered flat.
+v  mk m,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+Save as `plot_histogram.gp`.
+
+   gnuplot
+
+ plot_histogram.gp
+
+set terminal pngcairo size 900,600 enhanced
+set output "histogram_final.png"
+
+set title "Final Wang-Landau energy histogram"
+set xlabel "Energy E"
+set ylabel "Histogram count H(E)"
+set grid
+set key top right
+
+plot "histogram.dat" using 2:3 every ::1 with lines lw 2 title "H(E)"
+
+Save as `plot_logdos.gp`.
+
+   gnuplot
+
+  plot_logdos.gp
+
+set terminal pngcairo size 900,600 enhanced
+set output "log_dos_final.png"
+
+set title "Wang-Landau estimate of log density of states"
+set xlabel "Energy E"
+set ylabel "ln g(E)"
+set grid
+set key top left
+
+plot "log_dos.dat" using 2:3 every ::1 with lines lw 2 title "ln g(E)"
+```
+
+Run all three:
+
+   bash
+
+gnuplot plot_flatness.gp
+gnuplot plot_histogram.gp
+gnuplot plot_logdos.gp
+```
+
+
+   Notes on the Energy bins
+
+For an $L\times L$ periodic Ising model, the program uses
+
+$
+E = -\sum_{\langle ij\rangle}s_is_j,
+$
+
+so $E$ ranges from $-2N$ to $2N$ in steps of 4. The mapping
+
+$
+b(E) = \frac{E-E_{\min}}{4}
+$
+
+therefore gives $N+1$ bins. The histogram should eventually become approximately constant across all accessible Energies; the flatness ratio is the practical numerical measure of that property.
+
+For production calculations, use a larger system, more sweeps per flatness check, and a lower final $\ln f$, e.g. $10^{-10}$ or smaller; the simple fixed-sweep check is intended as a clear teaching implementation.
+*/

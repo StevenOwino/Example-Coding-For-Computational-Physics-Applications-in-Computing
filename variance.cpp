@@ -1,33 +1,5 @@
-/* The code below computes the Bartlett covariance matrix for an exponential autocorrelation model, then sums its entries to estimate the variance of \widehat{\tau}_{\mathrm{int}}(W)=\frac12+\sum_{t=1}^{W}\widehat{\rho}(t). 
-τ
-  
-int
-​	
- (W)= 
-2
-1
-​	
- +∑ 
-t=1
-W
-​	
-  
-ρ
-​	
- (t). It writes a CSV comparing that finite-window Bartlett sum with the Madras–Sokal large-WW approximation, \operatorname{Var}(\widehat{\tau}_{\mathrm{int}}) \approx \frac{2(2W+1)}{N}\tau_{\mathrm{int}}^2.Var( 
-τ
-  
-int
-​	
- )≈ 
-N
-2(2W+1)
-​	
- τ 
-int
-2
-​	
- . This approximation is intended for a window much larger than the integrated autocorrelation time, while still small relative to the series length. */
+/* The code below computes the Bartlett covariance matrix for an exponential autocorrelation model, then sums its' entries to estimate the variance of
+$\widehat{\tau_\mathrm{int}}$(W) = $\frac{1}{2}$ + $\sum_{t = 1}^{W}$ $\widehat{\rho}$(t). It writes a CSV comparing that finite-window Bartlett sum with the Madras–Sokal large-W approximation, $\operatorname{Var}(\widehat{\tau}_{\mathrm{int}})$ $\approx$ $\frac{2(2W+1)}{N}$ $\tau_{\mathrm{int}}^2$. This approximation is intended for a window much larger than the integrated autocorrelation Time, while still small relative to the series length. */
 
 #include <cmath>
 #include <fstream>
@@ -108,5 +80,5 @@ int main() {
     std::cout << "Wrote variance.csv\n"
               << "tau_int = " << tauInt << '\n'
               << "Compare the columns for W much larger than tau_int.\n";
-}
+} 
 
